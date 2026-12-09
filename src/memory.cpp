@@ -1,120 +1,146 @@
 #define NOMINMAX
 
 #include "memory.h"
-#include "log.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
-#include <string>
-
-namespace {
-
-bool ReadBytes(uintptr_t address, void* buffer, size_t size) {
-    __try {
-        memcpy(buffer, reinterpret_cast<const void*>(address), size);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-}
 
 namespace kx {
+namespace {
 
-uintptr_t Memory::ScanMainModule(const char* pattern, const char* mask) const {
-    const MODULEENTRY32 module = GetMainModule();
-    if (module.th32ModuleID == 0) {
-        LogError("ScanMainModule failed: main module not found", false);
-        return 0;
-    }
-
-    const uintptr_t begin = reinterpret_cast<uintptr_t>(module.modBaseAddr);
-    return ScanPatternRange(begin, begin + module.modBaseSize, pattern, mask);
+bool isReadableProtect(DWORD protect) noexcept {
+    if (protect & (PAGE_GUARD | PAGE_NOACCESS))
+        return false;
+    const DWORD base = protect & 0xFF;
+    return base == PAGE_READONLY || base == PAGE_READWRITE ||
+           base == PAGE_WRITECOPY || base == PAGE_EXECUTE_READ ||
+           base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
 }
 
-uintptr_t Memory::ScanPatternRange(uintptr_t begin, uintptr_t end, const char* pattern, const char* mask) const {
-    if (begin >= end)
+bool getMainModulePe(std::uintptr_t& outBase, std::size_t& outSize) noexcept {
+    const HMODULE mod = GetModuleHandleW(nullptr);
+    if (!mod)
+        return false;
+    const auto base = reinterpret_cast<std::uintptr_t>(mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return false;
+    outBase = base;
+    outSize = nt->OptionalHeader.SizeOfImage;
+    return outSize > 0;
+}
+
+std::size_t scanRange(
+    std::uintptr_t begin,
+    std::uintptr_t end,
+    const char* pattern,
+    const char* mask,
+    std::size_t patLen,
+    std::uintptr_t* hits,
+    std::size_t maxHits) noexcept {
+    if (patLen == 0 || begin >= end || maxHits == 0)
         return 0;
 
-    const size_t patternLength = strlen(mask);
-    if (patternLength == 0)
-        return 0;
-
-    constexpr size_t kChunkSize = 4096;
-    char buffer[kChunkSize];
-    uintptr_t current = begin;
-
-    while (current < end) {
-        const size_t remaining = static_cast<size_t>(end - current);
-        const size_t readSize = std::min(kChunkSize, remaining);
-        if (!ReadBytes(current, buffer, readSize)) {
-            current += readSize;
-            continue;
-        }
-
-        if (const char* found = ScanPatternInternal(buffer, readSize, pattern, mask))
-            return current + static_cast<uintptr_t>(found - buffer);
-
-        current += (readSize > patternLength) ? readSize - (patternLength - 1) : readSize;
-        if (end - current < patternLength)
+    std::size_t count = 0;
+    std::uintptr_t cursor = begin;
+    while (cursor < end && count < maxHits) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) == 0)
             break;
-    }
 
-    return 0;
-}
+        const std::uintptr_t regionEnd = std::min(
+            end, reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+        if (regionEnd <= cursor)
+            break;
 
-MODULEENTRY32 Memory::GetMainModule() const {
-    MODULEENTRY32 modEntry{ sizeof(MODULEENTRY32) };
-    const DWORD pid = GetCurrentProcessId();
-    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-    if (snapshot == INVALID_HANDLE_VALUE) {
-        modEntry.th32ModuleID = 0;
-        return modEntry;
-    }
+        if (mbi.State == MEM_COMMIT && isReadableProtect(mbi.Protect)) {
+            const std::size_t regionSize = static_cast<std::size_t>(regionEnd - cursor);
+            if (regionSize >= patLen) {
+                const auto* data = reinterpret_cast<const char*>(cursor);
+                const std::size_t limit = regionSize - patLen;
+                const bool firstWild = mask[0] == '?';
+                const char firstByte = pattern[0];
 
-    wchar_t exePath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    const wchar_t* exeName = wcsrchr(exePath, L'\\');
-    exeName = exeName ? exeName + 1 : exePath;
+                for (std::size_t i = 0; i <= limit && count < maxHits; ++i) {
+                    if (!firstWild && data[i] != firstByte)
+                        continue;
 
-    bool found = false;
-    if (Module32FirstW(snapshot, &modEntry)) {
-        do {
-            if (_wcsicmp(modEntry.szModule, exeName) == 0) {
-                found = true;
-                break;
-            }
-        } while (Module32NextW(snapshot, &modEntry));
-    }
-
-    CloseHandle(snapshot);
-    if (!found)
-        modEntry.th32ModuleID = 0;
-    return modEntry;
-}
-
-const char* Memory::ScanPatternInternal(const char* base, size_t size, const char* pattern, const char* mask) const {
-    const size_t patternLength = strlen(mask);
-    if (patternLength == 0 || size < patternLength)
-        return nullptr;
-
-    for (size_t i = 0; i <= size - patternLength; ++i) {
-        bool found = true;
-        for (size_t j = 0; j < patternLength; ++j) {
-            if (mask[j] != '?' && pattern[j] != base[i + j]) {
-                found = false;
-                break;
+                    bool match = true;
+                    for (std::size_t j = 1; j < patLen; ++j) {
+                        if (mask[j] != '?' && data[i + j] != pattern[j]) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match)
+                        hits[count++] = cursor + i;
+                }
             }
         }
-        if (found)
-            return base + i;
+
+        cursor = regionEnd;
     }
-    return nullptr;
+
+    return count;
 }
 
-bool Memory::WriteProtected(uintptr_t address, const void* data, size_t size) const {
-    if (!data || size == 0)
+} // namespace
+
+std::uintptr_t Memory::ScanMainModule(const char* pattern, const char* mask) const noexcept {
+    std::uintptr_t base = 0;
+    std::size_t size = 0;
+    if (!pattern || !mask || !getMainModulePe(base, size))
+        return 0;
+
+    std::uintptr_t hit = 0;
+    return scanRange(base, base + size, pattern, mask, std::strlen(mask), &hit, 1) == 1 ? hit : 0;
+}
+
+std::uintptr_t Memory::ScanCodeUnique(const char* pattern, const char* mask) const noexcept {
+    std::uintptr_t base = 0;
+    std::size_t size = 0;
+    if (!pattern || !mask || !getMainModulePe(base, size))
+        return 0;
+
+    const std::size_t patLen = std::strlen(mask);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+
+    std::uintptr_t hits[2]{};
+    std::size_t total = 0;
+    bool scannedCode = false;
+
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections && total < 2; ++i, ++section) {
+        if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
+            continue;
+        scannedCode = true;
+        const std::size_t secSize = std::max<std::size_t>(
+            section->Misc.VirtualSize, section->SizeOfRawData);
+        const std::uintptr_t secBegin = base + section->VirtualAddress;
+        const std::uintptr_t secEnd = std::min(base + size, secBegin + secSize);
+        total += scanRange(secBegin, secEnd, pattern, mask, patLen, hits + total, 2 - total);
+    }
+
+    if (!scannedCode)
+        total = scanRange(base, base + size, pattern, mask, patLen, hits, 2);
+
+    return total == 1 ? hits[0] : 0;
+}
+
+bool Memory::WriteFloatIfChanged(std::uintptr_t address, float value) const noexcept {
+    float live = 0.0f;
+    if (Read(address, live) && live == value)
+        return true;
+    return Write(address, value);
+}
+
+bool Memory::WriteProtected(std::uintptr_t address, const void* data, std::size_t size) const noexcept {
+    if (!isUserAddress(address) || !data || size == 0)
         return false;
 
     void* const ptr = reinterpret_cast<void*>(address);
@@ -124,25 +150,29 @@ bool Memory::WriteProtected(uintptr_t address, const void* data, size_t size) co
 
     bool ok = false;
     __try {
-        memcpy(ptr, data, size);
+        std::memcpy(ptr, data, size);
         ok = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ok = false;
     }
+
+    if (ok)
+        FlushInstructionCache(GetCurrentProcess(), ptr, size);
 
     DWORD ignored = 0;
     VirtualProtect(ptr, size, oldProtect, &ignored);
     return ok;
 }
 
-void Memory::LogError(const std::string& message, bool includeWinError) const {
-    std::string fullMessage = "ERROR: " + message;
-    if (includeWinError) {
-        const DWORD errorCode = GetLastError();
-        if (errorCode != 0)
-            fullMessage += " (WinError " + std::to_string(errorCode) + ")";
-    }
-    Log::add(fullMessage);
+bool Memory::SwapByte(std::uintptr_t address, std::uint8_t expectedFrom, std::uint8_t targetTo) const noexcept {
+    std::uint8_t live = 0;
+    if (!Read(address, live))
+        return false;
+    if (live == targetTo)
+        return true;
+    if (live != expectedFrom)
+        return false;
+    return WriteProtected(address, &targetTo, sizeof(targetTo));
 }
 
 } // namespace kx

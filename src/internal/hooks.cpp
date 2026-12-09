@@ -7,10 +7,19 @@
 #include <dxgi.h>
 #include <dxgi1_2.h>
 
+#include <atomic>
+#include <mutex>
+
 namespace kx {
 namespace {
 
-volatile LONG g_unloading = 0;
+std::atomic<bool> g_unloading{ false };
+std::atomic<bool> g_shutDown{ false };
+std::atomic<int> g_inFlightHooks{ 0 };
+
+std::mutex g_mhMutex;
+bool g_mhInitialized = false;
+HANDLE g_initThread = nullptr;
 HMODULE g_module = nullptr;
 
 using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
@@ -21,7 +30,22 @@ PresentFn oPresent = nullptr;
 Present1Fn oPresent1 = nullptr;
 ResizeFn oResize = nullptr;
 
-bool Hook(void* target, void* detour, void** original) {
+struct HookCallGuard {
+    HookCallGuard() noexcept { g_inFlightHooks.fetch_add(1, std::memory_order_acq_rel); }
+    ~HookCallGuard() noexcept { g_inFlightHooks.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+bool EnsureMinHookLocked() {
+    if (g_mhInitialized)
+        return true;
+    const MH_STATUS st = MH_Initialize();
+    if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED)
+        return false;
+    g_mhInitialized = true;
+    return true;
+}
+
+bool HookLocked(void* target, void* detour, void** original) {
     MH_STATUS st = MH_CreateHook(target, detour, original);
     if (st == MH_ERROR_ALREADY_CREATED) {
         MH_RemoveHook(target);
@@ -74,13 +98,13 @@ bool GetDxgiVtable(void** present, void** present1, void** resize) {
     if (ctx) ctx->Release();
     if (dev) dev->Release();
     if (sc) sc->Release();
-    DestroyWindow(hwnd);
+    if (hwnd) DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
     return ok;
 }
 
 void OnPresent(IDXGISwapChain* swapChain) {
-    if (g_unloading)
+    if (g_unloading.load(std::memory_order_acquire))
         return;
 
     static thread_local bool active = false;
@@ -102,11 +126,13 @@ void OnPresent(IDXGISwapChain* swapChain) {
 }
 
 HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT a, UINT b) {
+    HookCallGuard guard;
     OnPresent(sc);
     return oPresent(sc, a, b);
 }
 
 HRESULT WINAPI hkPresent1(IDXGISwapChain1* sc, UINT a, UINT b, const DXGI_PRESENT_PARAMETERS* p) {
+    HookCallGuard guard;
     OnPresent(sc);
     if (!oPresent1)
         return E_FAIL;
@@ -114,69 +140,95 @@ HRESULT WINAPI hkPresent1(IDXGISwapChain1* sc, UINT a, UINT b, const DXGI_PRESEN
 }
 
 HRESULT WINAPI hkResize(IDXGISwapChain* sc, UINT a, UINT b, UINT c, DXGI_FORMAT d, UINT e) {
-    const HRESULT hr = oResize(sc, a, b, c, d, e);
-    if (SUCCEEDED(hr) && Overlay_IsReady())
+    HookCallGuard guard;
+    // Release our back-buffer RTV before ResizeBuffers so DXGI does not fail with DXGI_ERROR_INVALID_CALL.
+    if (!g_unloading.load(std::memory_order_acquire) && Overlay_IsReady())
         Overlay_OnResize();
-    return hr;
+    return oResize(sc, a, b, c, d, e);
 }
 
 DWORD WINAPI HooksInitThread(LPVOID) {
-    const MH_STATUS st = MH_Initialize();
-    if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED)
-        return 1;
-
     void* present = nullptr;
     void* present1 = nullptr;
     void* resize = nullptr;
     if (!GetDxgiVtable(&present, &present1, &resize))
         return 1;
 
-    if (!Hook(present, &hkPresent, reinterpret_cast<void**>(&oPresent)))
+    std::lock_guard lock(g_mhMutex);
+    if (g_unloading.load(std::memory_order_acquire) || !EnsureMinHookLocked())
         return 1;
-    if (!Hook(resize, &hkResize, reinterpret_cast<void**>(&oResize)))
+
+    if (!HookLocked(present, &hkPresent, reinterpret_cast<void**>(&oPresent)))
+        return 1;
+    if (!HookLocked(resize, &hkResize, reinterpret_cast<void**>(&oResize)))
         return 1;
 
     MH_EnableHook(present);
     MH_EnableHook(resize);
-    if (present1 && Hook(present1, &hkPresent1, reinterpret_cast<void**>(&oPresent1)))
+    if (present1 && HookLocked(present1, &hkPresent1, reinterpret_cast<void**>(&oPresent1)))
         MH_EnableHook(present1);
 
     return 0;
 }
 
 DWORD WINAPI UnloadThread(LPVOID) {
-    Sleep(100);
+    Sleep(50);
     Hooks_Shutdown();
-    Sleep(200);
+    Sleep(100);
     if (g_module)
         FreeLibraryAndExitThread(g_module, 0);
     return 0;
 }
 
-}
+} // namespace
 
 bool Hooks_Init(HMODULE module) {
     g_module = module;
     HANDLE t = CreateThread(nullptr, 0, HooksInitThread, nullptr, 0, nullptr);
     if (!t)
         return false;
-    CloseHandle(t);
+    g_initThread = t;
     return true;
 }
 
+HMODULE Hooks_Module() noexcept {
+    return g_module;
+}
+
 void Hooks_Shutdown() {
-    static bool shutDown = false;
-    if (shutDown)
+    if (g_shutDown.exchange(true, std::memory_order_acq_rel))
         return;
-    shutDown = true;
+
+    g_unloading.store(true, std::memory_order_release);
+
+    if (g_initThread) {
+        WaitForSingleObject(g_initThread, 5000);
+        CloseHandle(g_initThread);
+        g_initThread = nullptr;
+    }
+
+    {
+        std::lock_guard lock(g_mhMutex);
+        if (g_mhInitialized)
+            MH_DisableHook(MH_ALL_HOOKS);
+    }
+
+    for (int i = 0; i < 200 && g_inFlightHooks.load(std::memory_order_acquire) > 0; ++i)
+        Sleep(5);
 
     Overlay_Shutdown();
-    MH_DisableHook(MH_ALL_HOOKS);
-    MH_Uninitialize();
+
+    {
+        std::lock_guard lock(g_mhMutex);
+        if (g_mhInitialized) {
+            MH_Uninitialize();
+            g_mhInitialized = false;
+        }
+    }
 }
 
 void Hooks_Unload() {
-    if (InterlockedCompareExchange(&g_unloading, 1, 0) != 0)
+    if (g_unloading.exchange(true, std::memory_order_acq_rel))
         return;
 
     HANDLE t = CreateThread(nullptr, 0, UnloadThread, nullptr, 0, nullptr);
@@ -184,4 +236,4 @@ void Hooks_Unload() {
         CloseHandle(t);
 }
 
-}
+} // namespace kx

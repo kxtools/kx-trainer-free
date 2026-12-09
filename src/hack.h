@@ -2,15 +2,18 @@
 
 #include "memory.h"
 
-#include <windows.h>
 #include <cstddef>
+#include <cstdint>
 
 namespace kx {
 
 class Hack {
 public:
+    ~Hack();
+
     bool initialize();
     void tick();
+    void restoreAll();
 
     void setFog(bool enabled);
     void setObjectClipping(bool enabled);
@@ -37,23 +40,23 @@ public:
 private:
     Memory m_mem;
 
-    uintptr_t m_baseSlot = 0;
-    uintptr_t m_fogAddr = 0;
-    uintptr_t m_objectClippingAddr = 0;
-    uintptr_t m_fullStrafeAddr = 0;
+    std::uintptr_t m_baseSlot = 0;
+    std::uintptr_t m_fogAddr = 0;
+    std::uintptr_t m_objectClippingAddr = 0;
+    std::uintptr_t m_fullStrafeAddr = 0;
 
-    uintptr_t m_xAddr = 0;
-    uintptr_t m_yAddr = 0;
-    uintptr_t m_zAddr = 0;
-    uintptr_t m_zHeight1Addr = 0;
-    uintptr_t m_zHeight2Addr = 0;
-    uintptr_t m_gravityAddr = 0;
-    uintptr_t m_speedAddr = 0;
-    uintptr_t m_wallClimbAddr = 0;
+    std::uintptr_t m_xAddr = 0;
+    std::uintptr_t m_yAddr = 0;
+    std::uintptr_t m_zAddr = 0;
+    std::uintptr_t m_zHeight1Addr = 0;
+    std::uintptr_t m_zHeight2Addr = 0;
+    std::uintptr_t m_gravityAddr = 0;
+    std::uintptr_t m_speedAddr = 0;
+    std::uintptr_t m_wallClimbAddr = 0;
 
-    float m_x = 0.f, m_y = 0.f, m_z = 0.f;
     float m_xSaved = 0.f, m_ySaved = 0.f, m_zSaved = 0.f;
     float m_savedSpeed = 0.f;
+    bool m_hasSavedSpeed = false;
     bool m_positionSaved = false;
 
     bool m_fogEnabled = false;
@@ -71,10 +74,14 @@ private:
     void fail(const char* message);
     void refreshAddresses();
 
-    uintptr_t scanRequired(const char* label, const char* pattern, const char* mask, unsigned offset = 0);
+    std::uintptr_t scanCodePatch(
+        const char* label, const char* pattern, const char* mask, std::size_t patchOffset,
+        std::uint8_t offByte, std::uint8_t onByte);
+    void applyCodePatch(const char* label, std::uintptr_t addr, bool enabled,
+        std::uint8_t offByte, std::uint8_t onByte) const;
 
-    void readPosition();
-    void writePosition(float x, float y, float z);
+    bool readPosition(float& x, float& y, float& z) const;
+    void writePosition(float x, float y, float z) const;
 };
 
-}
+} // namespace kx

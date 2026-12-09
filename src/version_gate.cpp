@@ -1,6 +1,7 @@
 #include "version_gate.h"
 
 #include "constants.h"
+#include "internal/app.h"
 #include "log.h"
 #include "shell_util.h"
 
@@ -14,11 +15,17 @@
 namespace kx {
 namespace {
 
+constexpr DWORD kFetchTimeoutMs = 20000;
+constexpr DWORD kPollSliceMs = 100;
+constexpr std::size_t kMaxResponseBytes = 65536;
+
 bool fetchUrl(const std::string& url, std::string& body) {
     wchar_t tmp[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, tmp);
+    if (!GetTempPathW(MAX_PATH, tmp))
+        return false;
     wchar_t out[MAX_PATH]{};
-    GetTempFileNameW(tmp, L"kx", 0, out);
+    if (!GetTempFileNameW(tmp, L"kx", 0, out))
+        return false;
 
     wchar_t sys[MAX_PATH]{};
     GetSystemDirectoryW(sys, MAX_PATH);
@@ -39,27 +46,56 @@ bool fetchUrl(const std::string& url, std::string& body) {
         return false;
     }
 
-    WaitForSingleObject(pi.hProcess, 20000);
+    const ULONGLONG deadline = GetTickCount64() + kFetchTimeoutMs;
+    bool finished = false;
+    while (!App_IsStopping()) {
+        const DWORD wait = WaitForSingleObject(pi.hProcess, kPollSliceMs);
+        if (wait == WAIT_OBJECT_0) {
+            finished = true;
+            break;
+        }
+        if (wait != WAIT_TIMEOUT || GetTickCount64() >= deadline)
+            break;
+    }
+
     DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
+    if (finished) {
+        GetExitCodeProcess(pi.hProcess, &code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 1000);
+    }
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    if (code != 0) {
+
+    if (!finished || code != 0) {
         DeleteFileW(out);
         return false;
     }
 
-    HANDLE f = CreateFileW(out, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    DeleteFileW(out);
-    if (f == INVALID_HANDLE_VALUE)
+    HANDLE f = CreateFileW(out, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        DeleteFileW(out);
         return false;
+    }
 
-    char data[4096]{};
+    body.clear();
+    char chunk[4096];
     DWORD n = 0;
-    ReadFile(f, data, sizeof(data) - 1, &n, nullptr);
+    while (ReadFile(f, chunk, sizeof(chunk), &n, nullptr) && n > 0) {
+        if (body.size() + n > kMaxResponseBytes) {
+            CloseHandle(f);
+            DeleteFileW(out);
+            body.clear();
+            return false;
+        }
+        body.append(chunk, n);
+    }
+
     CloseHandle(f);
-    body.assign(data, n);
-    return true;
+    DeleteFileW(out);
+    return !body.empty();
 }
 
 } // namespace

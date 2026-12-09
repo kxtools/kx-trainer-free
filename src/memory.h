@@ -1,46 +1,50 @@
 #pragma once
 
 #include <windows.h>
-#include <tlhelp32.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <sstream>
 #include <string>
 
 namespace kx {
 
-inline std::string to_hex(uintptr_t address) {
+inline std::string to_hex(std::uintptr_t address) {
     std::ostringstream oss;
     oss << "0x" << std::hex << std::uppercase << address;
     return oss.str();
 }
 
+inline bool isUserAddress(std::uintptr_t address) noexcept {
+    constexpr std::uintptr_t kMinUser = 0x10000;
+    constexpr std::uintptr_t kMaxUser = 0x00007FFFFFFFFFFFULL;
+    return address >= kMinUser && address <= kMaxUser;
+}
+
 class Memory {
 public:
     template <typename T>
-    bool Read(uintptr_t address, T& outValue) const;
+    bool Read(std::uintptr_t address, T& outValue) const noexcept;
 
     template <typename T>
-    bool Write(uintptr_t address, const T& value) const;
+    bool Write(std::uintptr_t address, const T& value) const noexcept;
 
-    bool WriteProtected(uintptr_t address, const void* data, size_t size) const;
+    bool WriteFloatIfChanged(std::uintptr_t address, float value) const noexcept;
+    bool WriteProtected(std::uintptr_t address, const void* data, std::size_t size) const noexcept;
+    bool SwapByte(std::uintptr_t address, std::uint8_t expectedFrom, std::uint8_t targetTo) const noexcept;
 
     template <std::size_t N>
-    uintptr_t ResolvePointerChain(uintptr_t baseAddress, const std::array<unsigned int, N>& offsets) const;
+    std::uintptr_t ResolvePointerChain(std::uintptr_t baseAddress, const std::array<unsigned int, N>& offsets) const noexcept;
 
-    uintptr_t ScanMainModule(const char* pattern, const char* mask) const;
-
-private:
-    uintptr_t ScanPatternRange(uintptr_t begin, uintptr_t end, const char* pattern, const char* mask) const;
-    MODULEENTRY32 GetMainModule() const;
-    const char* ScanPatternInternal(const char* base, size_t size, const char* pattern, const char* mask) const;
-    void LogError(const std::string& message, bool includeWinError = true) const;
+    std::uintptr_t ScanMainModule(const char* pattern, const char* mask) const noexcept;
+    std::uintptr_t ScanCodeUnique(const char* pattern, const char* mask) const noexcept;
 };
 
 template <typename T>
-bool Memory::Read(uintptr_t address, T& outValue) const {
+bool Memory::Read(std::uintptr_t address, T& outValue) const noexcept {
+    if (!isUserAddress(address) || address > UINTPTR_MAX - sizeof(T))
+        return false;
     __try {
         outValue = *reinterpret_cast<const T*>(address);
         return true;
@@ -50,7 +54,9 @@ bool Memory::Read(uintptr_t address, T& outValue) const {
 }
 
 template <typename T>
-bool Memory::Write(uintptr_t address, const T& value) const {
+bool Memory::Write(std::uintptr_t address, const T& value) const noexcept {
+    if (!isUserAddress(address) || address > UINTPTR_MAX - sizeof(T))
+        return false;
     __try {
         *reinterpret_cast<T*>(address) = value;
         return true;
@@ -60,10 +66,10 @@ bool Memory::Write(uintptr_t address, const T& value) const {
 }
 
 template <std::size_t N>
-uintptr_t Memory::ResolvePointerChain(uintptr_t baseAddress, const std::array<unsigned int, N>& offsets) const {
-    uintptr_t currentAddress = baseAddress;
+std::uintptr_t Memory::ResolvePointerChain(std::uintptr_t baseAddress, const std::array<unsigned int, N>& offsets) const noexcept {
+    std::uintptr_t currentAddress = baseAddress;
     for (std::size_t i = 0; i < N; ++i) {
-        if (!Read(currentAddress, currentAddress) || currentAddress == 0)
+        if (!Read(currentAddress, currentAddress) || !isUserAddress(currentAddress))
             return 0;
         currentAddress += offsets[i];
     }

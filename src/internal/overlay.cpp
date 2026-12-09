@@ -18,6 +18,7 @@ constexpr int kMenuToggleVk = Constants::MENU_TOGGLE;
 
 bool g_imguiReady = false;
 bool g_showMenu = false;
+bool g_menuKeyDown = false;
 
 ImGuiGameWndProc g_wndproc;
 
@@ -78,11 +79,16 @@ bool EnsureRtv(IDXGISwapChain* swapChain) {
 }
 
 void PollMenuToggle() {
-    static bool keyDown = false;
+    const HWND game = g_wndproc.hwnd();
+    if (game && GetForegroundWindow() != game) {
+        g_menuKeyDown = false;
+        return;
+    }
+
     const bool pressed = (GetAsyncKeyState(kMenuToggleVk) & 0x8000) != 0;
-    if (pressed && !keyDown)
+    if (pressed && !g_menuKeyDown)
         g_showMenu = !g_showMenu;
-    keyDown = pressed;
+    g_menuKeyDown = pressed;
 }
 
 void RenderFrame(IDXGISwapChain* swapChain) {
@@ -146,6 +152,7 @@ bool Overlay_Init(IDXGISwapChain* swapChain, ID3D11Device* device) {
 
     g_imguiReady = true;
     g_showMenu = false;
+    g_menuKeyDown = false;
     g_wndproc.setImGuiReady(true);
     return true;
 }
@@ -170,6 +177,8 @@ void Overlay_Shutdown() {
     ReleaseRtv();
     ShutdownImGui();
     g_imguiReady = false;
+    g_showMenu = false;
+    g_menuKeyDown = false;
 
     if (g_context) {
         g_context->Release();

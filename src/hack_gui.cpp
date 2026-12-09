@@ -226,8 +226,10 @@ void HackGUI::persistHotkeys() {
 }
 
 void HackGUI::persistToggles() {
-    for (const auto& toggle : kToggles)
-        Config::setToggle(toggle.name, (m_hack.*toggle.isEnabled)());
+    for (std::size_t i = 0; i < kToggleCount; ++i) {
+        const auto& toggle = kToggles[i];
+        Config::setToggle(toggle.name, m_holdMode[i] ? false : (m_hack.*toggle.isEnabled)());
+    }
     Config::save();
 }
 
@@ -289,6 +291,7 @@ void HackGUI::beginRebind(int index) {
     m_rebindingIndex = index;
     m_rebindPhase = RebindPhase::WaitRelease;
     m_rebindPreview = {};
+    updateKeyState();
 }
 
 void HackGUI::endRebind() {
@@ -324,8 +327,6 @@ bool HackGUI::tryAssignBinding(int index, const Config::KeyChord& binding) {
 }
 
 void HackGUI::handleHoldHotkeys() {
-    bool changed = false;
-
     for (std::size_t i = 0; i < kToggleCount; ++i) {
         if (!m_holdMode[i])
             continue;
@@ -340,11 +341,7 @@ void HackGUI::handleHoldHotkeys() {
             continue;
 
         (m_hack.*toggle.setEnabled)(on);
-        changed = true;
     }
-
-    if (changed)
-        persistToggles();
 }
 
 void HackGUI::handlePressedHotkeys() {
@@ -393,18 +390,13 @@ bool HackGUI::shouldProcessHotkeys() const {
 }
 
 void HackGUI::releaseHoldToggles() {
-    bool changed = false;
     for (std::size_t i = 0; i < kToggleCount; ++i) {
         if (!m_holdMode[i])
             continue;
         const auto& toggle = kToggles[i];
-        if ((m_hack.*toggle.isEnabled)()) {
+        if ((m_hack.*toggle.isEnabled)())
             (m_hack.*toggle.setEnabled)(false);
-            changed = true;
-        }
     }
-    if (changed)
-        persistToggles();
 }
 
 void HackGUI::handleRebinding() {
@@ -566,6 +558,8 @@ void HackGUI::render(bool* showMenu) {
     m_hack.tick();
 
     const bool visible = showMenu && *showMenu;
+    if (!m_menuWasVisible && visible)
+        updateKeyState();
     if (m_menuWasVisible && !visible) {
         if (m_rebindPhase != RebindPhase::None)
             endRebind();

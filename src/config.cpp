@@ -1,5 +1,6 @@
 #include "config.h"
 #include "constants.h"
+#include "internal/hooks.h"
 #include "key_chord.h"
 #include "path_util.h"
 
@@ -46,8 +47,10 @@ nlohmann::json defaultDocument() {
 }
 
 std::wstring configPath() {
-    return moduleDirectoryForFile(
-        GetModuleHandleW(Constants::DLL_FILENAME), L"config.json");
+    HMODULE mod = Hooks_Module();
+    if (!mod)
+        mod = GetModuleHandleW(Constants::DLL_FILENAME);
+    return moduleDirectoryForFile(mod, L"config.json");
 }
 
 bool hasWindowLayout() {
